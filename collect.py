@@ -20,7 +20,8 @@ class AParser(HTMLParser):
  def __init__(self): super().__init__(); self.links=[]; self.cur=None
  def handle_starttag(self,tag,attrs):
   d=dict(attrs)
-  if tag=='a' and d.get('href'): self.cur={'href':d['href'],'text':''}
+  if tag=='a' and d.get('href'):
+   self.cur={'href':d['href'],'text':'','label':d.get('title') or d.get('aria-label') or d.get('data-title') or d.get('data-name') or ''}
  def handle_data(self,data):
   if self.cur is not None: self.cur['text']+=data
  def handle_endtag(self,tag):
@@ -69,6 +70,30 @@ def parse_munpia_text(text):
  parts=t.split(); author=parts.pop() if len(parts)>1 else ''; title=' '.join(parts).strip() if parts else t.strip()
  return title or text.strip(),author,purchases,chapters,views
 
+def fetch_detail_title(detail_url):
+ """Try authoritative title metadata on the work detail page; never guess a split."""
+ try:
+  page=fetch(detail_url)
+  patterns=[
+   r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)',
+   r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title["\']',
+   r'<meta[^>]+name=["\']twitter:title["\'][^>]+content=["\']([^"\']+)',
+   r'<title[^>]*>(.*?)</title>'
+  ]
+  for pat in patterns:
+   m=re.search(pat,page,re.I|re.S)
+   if m:
+    value=re.sub(r'<[^>]+>','',m.group(1)).replace('&amp;','&').replace('&#39;',"'").replace('&quot;','"').strip()
+    value=re.sub(r'\s*[|｜-]\s*(네이버 시리즈|네이버 시리즈온|카카오페이지|리디|문피아).*$', '', value).strip()
+    if 1<len(value)<=90: return value
+ except Exception:
+  pass
+ return ''
+
+def looks_like_card_text(text):
+ t=text.strip()
+ return bool(re.search(r'(?:연재무료|무료연재|완결|총\s*\d+화|\d{1,4}화|\d{1,4}다몽)$',t) or re.search(r'[가-힣]\d{1,4}[가-힣]{1,8}$',t))
+
 def parse_links(medium,platform,category,url,family,basis,content):
  parser=AParser(); parser.feed(content); out=[]; seen=set()
  for a in parser.links:
@@ -78,10 +103,19 @@ def parse_links(medium,platform,category,url,family,basis,content):
   if len(raw)<2: continue
   if family=='munpia': title,author,purchases,chapters,views=parse_munpia_text(raw)
   else:
-   title=re.sub(r'^\s*(?:\d{1,3}\s*)?(?:UP|신작|완결|연재무료)\s*','',raw).strip()
+   # Prefer a dedicated title/ARIA label over the full card's concatenated visible text.
+   label=re.sub(r'\s+',' ',a.get('label','')).strip()
+   title=label if label and len(label)<=90 else raw
+   title=re.sub(r'^\s*(?:\d{1,3}\s*)?(?:UP|신작|완결|연재무료)\s*','',title).strip()
+   # If the link text appears to contain chapter/status/author fragments, ask the detail page metadata.
+   if (not label or title==raw) and looks_like_card_text(title):
+    canonical=fetch_detail_title(href)
+    if canonical: title=canonical
    author=''; purchases=chapters=views=None
-  if len(title)>90 or title in seen or title in {'상세보기','더보기','전체보기','웹소설','웹툰','랭킹'}: continue
-  seen.add(title)
+  if len(title)>90 or title in {'상세보기','더보기','전체보기','웹소설','웹툰','랭킹'}: continue
+  identity=(href.rstrip('/').lower(),title.lower())
+  if identity in seen: continue
+  seen.add(identity)
   out.append({'medium':medium,'platform':platform,'week':week_key(),'category':category,'rank':len(out)+1,'title':title,'author':author,'publisher':'','views':views,'totalViews':views,'totalMetricLabel':'누적 조회수' if views is not None else '','weeklyPurchases':purchases,'chapters':chapters,'basis':basis,'checked':date.today().isoformat(),'link':href,'source':url,'note':basis+' · 공개 페이지에서 식별 가능한 수치만 기록.','capturedAt':datetime.now(timezone.utc).isoformat()})
   if len(out)>=100: break
  return out
@@ -102,8 +136,13 @@ def main():
  if path.exists():
   try: old=json.loads(path.read_text(encoding='utf-8'))
   except Exception: pass
- merged={((r.get('medium') or '웹툰'),r.get('week'),r.get('platform'),r.get('category'),r.get('link') or r.get('title')):r for r in old.get('records',[])}
- for r in records: merged[(r['medium'],r['week'],r['platform'],r['category'],r.get('link') or r['title'])]=r
+ merged={}
+ for r in old.get('records',[]):
+  key=((r.get('medium') or '웹툰'),r.get('week'),r.get('platform'),r.get('category'),(r.get('link') or r.get('title') or '').rstrip('/').lower())
+  merged[key]=r
+ for r in records:
+  key=(r['medium'],r['week'],r['platform'],r['category'],(r.get('link') or r.get('title') or '').rstrip('/').lower())
+  merged[key]=r
  feed['records']=list(merged.values()); path.write_text(json.dumps(feed,ensure_ascii=False,indent=2),encoding='utf-8')
  print(json.dumps(status,ensure_ascii=False,indent=2))
 if __name__=='__main__': main()
